@@ -1,82 +1,212 @@
-How to test the rule
-1) Preparation
+# Detection Testing Guide
 
-Enable PowerShell Script Block Logging on the test server (elevated PowerShell):
+## Overview
 
-`powershell
+This guide explains how to validate the detection rule for **Allow Inbound Traffic in Firewall Rule**.
+
+The test verifies that:
+
+- A PowerShell command creating an inbound firewall rule with `Action Allow` triggers the detection.
+- A similar command using `Action Block` does not trigger the detection.
+- The generated PowerShell Script Block Logging events are successfully forwarded to Splunk.
+- The detection search and its filtering macros work as expected.
+
+## 1. Prerequisites and Preparation
+
+Before running the tests, make sure you have:
+
+- A Windows test machine.
+- PowerShell administrator privileges.
+- Splunk Universal Forwarder installed and running.
+- PowerShell Operational event logs forwarded to Splunk.
+- The required Splunk macros configured.
+
+### Enable PowerShell Script Block Logging
+
+Run the following command in an elevated PowerShell session:
+
+```powershell
 $p = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging"
 New-Item -Path $p -Force | Out-Null
-Set-ItemProperty -Path $p -Name EnableScriptBlockLogging -Value 1`
+Set-ItemProperty -Path $p -Name EnableScriptBlockLogging -Value 1
+```
 
-(Or via GPO: Administrative Templates > Windows Components > Windows PowerShell > Turn on PowerShell Script Block Logging.)
+Alternatively, enable it through Group Policy:
 
-Collect the channel with the Universal Forwarder (inputs.conf):
+Administrative Templates > Windows Components > Windows PowerShell > Turn on PowerShell Script Block Logging.
 
+### Configure Universal Forwarder
+
+Add the following configuration to `inputs.conf`:
+
+```ini
 [WinEventLog://Microsoft-Windows-PowerShell/Operational]
 disabled = 0
 renderXml = true
 index = <your_windows_index>
+```
 
-XML rendering plus the Splunk Add-on for Microsoft Windows gives you the fields this detection needs, such as ScriptBlockText.
+XML rendering and the Splunk Add-on for Microsoft Windows provide fields required by the detection, including `ScriptBlockText`.
 
-Check Splunk has these macros (Settings > Advanced search > Search macros): powershell, security_content_ctime, and allow_inbound_traffic_in_firewall_rule_filter. The powershell macro must match the source of your PowerShell channel.
+### Verify Required Macros
 
-2) Run the tests (one command per execution)
+In Splunk, navigate to:
 
-Important: Run each command separately, and do not put comments containing Allow, Inbound, or firewall in the text. If you run several commands in one script block, the negative test will also match because of the words in the positive test.
+Settings > Advanced Search > Search Macros
 
-Positive test (should alert):
+Make sure these macros are available:
 
-powershell
+- `powershell`
+- `security_content_ctime`
+- `allow_inbound_traffic_in_firewall_rule_filter`
+
+The `powershell` macro must match the source of your PowerShell event channel.
+
+## 2. Execute the Tests
+
+**Important:**
+
+- Run each test command separately.
+- Do not combine positive and negative test commands into one script block.
+- Do not add comments containing the detection keywords to the test commands.
+- Run the tests only in an isolated test environment.
+
+### Test 1: Positive Test
+
+Expected result: **The detection should trigger.**
+
+Run:
+
+```powershell
 New-NetFirewallRule -DisplayName "ESCU-TEST-4444" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 4444 -Profile Any
+```
 
-Negative test (should not alert, because it has no Allow):
+This command creates an inbound firewall rule allowing TCP traffic on port 4444.
 
-powershell
+### Test 2: Negative Test
+
+Expected result: **The detection should not trigger.**
+
+Run this command separately:
+
+```powershell
 New-NetFirewallRule -DisplayName "ESCU-TEST-NEG" -Direction Inbound -Action Block -Protocol TCP -LocalPort 4445
+```
 
-Cleanup:
+This command creates a blocking firewall rule instead of an allowing rule.
 
-powershell
+### Cleanup
+
+After testing, remove the temporary firewall rules:
+
+```powershell
 Remove-NetFirewallRule -DisplayName "ESCU-TEST-4444"
 Remove-NetFirewallRule -DisplayName "ESCU-TEST-NEG"
+```
 
-Optional gap test: run netsh advfirewall firewall add rule name=x dir=in action=allow protocol=TCP localport=4444. This will not trigger the rule, because it requires -LocalPort with a leading dash. It is a known blind spot that needs a separate detection.
+### Optional: Detection Gap Test
 
-3) Verify step by step
+Run:
 
-A) On Windows first (confirm the event exists):
+```powershell
+netsh advfirewall firewall add rule name=x dir=in action=allow protocol=TCP localport=4444
+```
 
-powershell
+Expected result: This command will not trigger the current detection because the detection specifically requires `-LocalPort`.
+
+This represents a known detection gap that may require a separate detection rule.
+
+## 3. Verify the Results
+
+### A. Verify Events on Windows
+
+Run:
+
+```powershell
 Get-WinEvent -LogName "Microsoft-Windows-PowerShell/Operational" -MaxEvents 50 |
   Where-Object { $_.Id -eq 4104 -and $_.Message -like "*ESCU-TEST*" } |
   Format-List TimeCreated, Message
+```
 
-B) In Splunk (wait a few minutes for forwarding):
+Expected result:
 
+You should see PowerShell Event ID 4104 containing the test command.
+
+### B. Verify Events in Splunk
+
+Wait a few minutes for Universal Forwarder to forward the events.
+
+Run:
+
+```spl
 index=<your_index> host=<test_host> EventCode=4104 "ESCU-TEST" earliest=-30m
 | table _time host EventCode ScriptBlockText
+```
 
-C) The rule itself (restricted by host and a short time range):
+Expected result:
 
-`powershell` host=<test_host> EventCode=4104 ScriptBlockText = "*firewall*" ScriptBlockText = "*Inbound*" ScriptBlockText = "*Allow*" ScriptBlockText = "*-LocalPort*" earliest=-30m
+You should see the positive and negative test events in Splunk.
+
+### C. Run the Detection Search
+
+Replace the host and index placeholders as needed.
+
+```spl
+`powershell` host=<test_host> EventCode=4104 ScriptBlockText="*firewall*" ScriptBlockText="*Inbound*" ScriptBlockText="*Allow*" ScriptBlockText="*-LocalPort*" earliest=-30m
 | fillnull
 | stats count min(_time) as firstTime max(_time) as lastTime BY dest signature signature_id user_id vendor_product EventID Guid Opcode Name Path ProcessID ScriptBlockId ScriptBlockText
 | `security_content_ctime(firstTime)`
 | `security_content_ctime(lastTime)`
 | `allow_inbound_traffic_in_firewall_rule_filter`
+```
 
-Only the positive test should appear.
+Expected result:
 
-D) The correlation search in Enterprise Security: in Content Management, open the rule and click "Run search". To see a notable event, run it on a short schedule (for example every 5 minutes) or wait for its normal run, then check Incident Review.
+- The positive test should match the detection.
+- The negative test should not match because it uses `Action Block`.
+- The optional `netsh` test should not match this detection.
 
-4) Troubleshooting
-Problem	Likely cause and fix
-No 4104 event on Windows	Script Block Logging is not enabled, or PowerShell was not run as administrator (New-NetFirewallRule requires it)
-Event on Windows but not in Splunk	Wrong inputs.conf or index; the forwarder is not running; your role cannot search that index
-Events exist but the rule returns nothing	The powershell macro does not match your source; ScriptBlockText is not extracted (Windows add-on missing or renderXml differs). Check with | fieldsummary
-Macro error	allow_inbound_traffic_in_firewall_rule_filter or security_content_ctime is not defined; ESCU is not fully installed
-Only some runs appear	Long script blocks are split across multiple events (MessageNumber/MessageTotal); keep the test short
-5) Optional: automated testing
+### D. Verify the Correlation Search in Enterprise Security
 
-For testing at scale, you can replay simulated data from the splunk/attack_data repository or use Attack Range. For a quick confirmation, the manual test above is enough.
+1. Open Content Management.
+2. Locate the detection rule.
+3. Select **Run search**.
+4. Review the search results.
+5. For a notable event, allow the scheduled correlation search to run or configure a short test schedule, such as every five minutes.
+6. Open Incident Review and check for the resulting notable event.
+
+## 4. Troubleshooting
+
+| Problem | Possible cause |
+|---|---|
+| No Event ID 4104 on Windows | Script Block Logging is not enabled. |
+| Event exists on Windows but not in Splunk | Incorrect `inputs.conf`, index configuration, or Universal Forwarder issue. |
+| Events exist but detection returns no results | Incorrect PowerShell macro or missing `ScriptBlockText` extraction. |
+| Macro error | Required ESCU macros are missing or not configured. |
+| Only some test commands appear | Script blocks may be split across multiple events. Check `MessageNumber` and `MessageTotal`. |
+
+For field extraction troubleshooting, try:
+
+```spl
+index=<your_index> EventCode=4104
+| fieldsummary
+```
+
+## 5. Optional: Automated Testing
+
+For larger-scale testing, consider:
+
+- [Splunk Attack Data](https://github.com/splunk/attack_data)
+- [Splunk Attack Range](https://github.com/splunk/attack_range)
+
+For a quick validation, the manual tests described above should be sufficient.
+
+## 6. Expected Test Results
+
+| Test | Expected Detection Result |
+|---|---|
+| Positive: Inbound + Allow | Alert |
+| Negative: Inbound + Block | No alert |
+| Optional: Netsh command | No alert |
+
+**Success Criteria:** The detection successfully identifies the positive PowerShell test while excluding the negative test.
