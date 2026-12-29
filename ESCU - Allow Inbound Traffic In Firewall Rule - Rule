@@ -3,10 +3,10 @@ How to test the rule
 
 Enable PowerShell Script Block Logging on the test server (elevated PowerShell):
 
-powershell
+`powershell
 $p = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging"
 New-Item -Path $p -Force | Out-Null
-Set-ItemProperty -Path $p -Name EnableScriptBlockLogging -Value 1
+Set-ItemProperty -Path $p -Name EnableScriptBlockLogging -Value 1`
 
 (Or via GPO: Administrative Templates > Windows Components > Windows PowerShell > Turn on PowerShell Script Block Logging.)
 
