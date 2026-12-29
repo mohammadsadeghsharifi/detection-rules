@@ -1,0 +1,82 @@
+How to test the rule
+1) Preparation
+
+Enable PowerShell Script Block Logging on the test server (elevated PowerShell):
+
+powershell
+$p = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging"
+New-Item -Path $p -Force | Out-Null
+Set-ItemProperty -Path $p -Name EnableScriptBlockLogging -Value 1
+
+(Or via GPO: Administrative Templates > Windows Components > Windows PowerShell > Turn on PowerShell Script Block Logging.)
+
+Collect the channel with the Universal Forwarder (inputs.conf):
+
+[WinEventLog://Microsoft-Windows-PowerShell/Operational]
+disabled = 0
+renderXml = true
+index = <your_windows_index>
+
+XML rendering plus the Splunk Add-on for Microsoft Windows gives you the fields this detection needs, such as ScriptBlockText.
+
+Check Splunk has these macros (Settings > Advanced search > Search macros): powershell, security_content_ctime, and allow_inbound_traffic_in_firewall_rule_filter. The powershell macro must match the source of your PowerShell channel.
+
+2) Run the tests (one command per execution)
+
+Important: Run each command separately, and do not put comments containing Allow, Inbound, or firewall in the text. If you run several commands in one script block, the negative test will also match because of the words in the positive test.
+
+Positive test (should alert):
+
+powershell
+New-NetFirewallRule -DisplayName "ESCU-TEST-4444" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 4444 -Profile Any
+
+Negative test (should not alert, because it has no Allow):
+
+powershell
+New-NetFirewallRule -DisplayName "ESCU-TEST-NEG" -Direction Inbound -Action Block -Protocol TCP -LocalPort 4445
+
+Cleanup:
+
+powershell
+Remove-NetFirewallRule -DisplayName "ESCU-TEST-4444"
+Remove-NetFirewallRule -DisplayName "ESCU-TEST-NEG"
+
+Optional gap test: run netsh advfirewall firewall add rule name=x dir=in action=allow protocol=TCP localport=4444. This will not trigger the rule, because it requires -LocalPort with a leading dash. It is a known blind spot that needs a separate detection.
+
+3) Verify step by step
+
+A) On Windows first (confirm the event exists):
+
+powershell
+Get-WinEvent -LogName "Microsoft-Windows-PowerShell/Operational" -MaxEvents 50 |
+  Where-Object { $_.Id -eq 4104 -and $_.Message -like "*ESCU-TEST*" } |
+  Format-List TimeCreated, Message
+
+B) In Splunk (wait a few minutes for forwarding):
+
+index=<your_index> host=<test_host> EventCode=4104 "ESCU-TEST" earliest=-30m
+| table _time host EventCode ScriptBlockText
+
+C) The rule itself (restricted by host and a short time range):
+
+`powershell` host=<test_host> EventCode=4104 ScriptBlockText = "*firewall*" ScriptBlockText = "*Inbound*" ScriptBlockText = "*Allow*" ScriptBlockText = "*-LocalPort*" earliest=-30m
+| fillnull
+| stats count min(_time) as firstTime max(_time) as lastTime BY dest signature signature_id user_id vendor_product EventID Guid Opcode Name Path ProcessID ScriptBlockId ScriptBlockText
+| `security_content_ctime(firstTime)`
+| `security_content_ctime(lastTime)`
+| `allow_inbound_traffic_in_firewall_rule_filter`
+
+Only the positive test should appear.
+
+D) The correlation search in Enterprise Security: in Content Management, open the rule and click "Run search". To see a notable event, run it on a short schedule (for example every 5 minutes) or wait for its normal run, then check Incident Review.
+
+4) Troubleshooting
+Problem	Likely cause and fix
+No 4104 event on Windows	Script Block Logging is not enabled, or PowerShell was not run as administrator (New-NetFirewallRule requires it)
+Event on Windows but not in Splunk	Wrong inputs.conf or index; the forwarder is not running; your role cannot search that index
+Events exist but the rule returns nothing	The powershell macro does not match your source; ScriptBlockText is not extracted (Windows add-on missing or renderXml differs). Check with | fieldsummary
+Macro error	allow_inbound_traffic_in_firewall_rule_filter or security_content_ctime is not defined; ESCU is not fully installed
+Only some runs appear	Long script blocks are split across multiple events (MessageNumber/MessageTotal); keep the test short
+5) Optional: automated testing
+
+For testing at scale, you can replay simulated data from the splunk/attack_data repository or use Attack Range. For a quick confirmation, the manual test above is enough.
